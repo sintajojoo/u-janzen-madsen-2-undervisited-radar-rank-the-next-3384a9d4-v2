@@ -1,42 +1,37 @@
-// Undervisited Radar v2 — "which undervisited games break out next?"
+// Undervisited Radar v2 — rebuild session.
 // Bounty: u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4
 //
-// Reads every snapshot in the input directory (/input/<id>.in, or the
-// directory named by MAKEFUN_INPUT_DIR) and writes one answer per snapshot
-// to the output directory (/output/<id>.out, or MAKEFUN_OUTPUT_DIR) as
-// {"ranked": [game ids]}. No stdout output, no randomness, no wall clock.
+// For each snapshot in the input directory, rank the undervisited games
+// (visits < 25,000) most likely to reach 100,000 visits within 30 days.
+// Input: /input/<id>.in (or $MAKEFUN_INPUT_DIR). Output: one
+// /output/<id>.out (or $MAKEFUN_OUTPUT_DIR) per snapshot, JSON
+// {"ranked": [game ids]}. No stdout, no randomness, no wall clock.
 //
-// Model (fitted from the 12 public practice snapshots, 2,325 eligible
-// games, OLS on log(future30 + 1)):
-//   * Two models, D and F, averaged. D uses level, slope, momentum,
-//     live mean, favourites, session length and the last3/live-mean
-//     ratio; F adds log(visits + 1) and log(days since release).
-//   * P(breakout) = 1 - Phi((log(100000 - visits) - pred) / sigma),
-//     averaged over the two models.
-//   * Spike penalty: a one-day spike (max/median > 4) with no follow
-//     through (momentum < 1.2) is usually a flash, not growth: pred - 0.5
-//     and P x 0.5.
-//   * Steady-grower correction (new in v2): a game growing steadily
-//     (log-slope > 0.10 over at least 7 live days, no spike) compounds.
-//     A linear-in-logs OLS underestimates that compounding, so its
+// Model — ensemble of two OLS fits on log(future30 + 1), fitted on the 12
+// public practice snapshots (2,325 eligible games). Weights live in
+// weights.json, loaded at start:
+//   * D: intercept, log(last3+1), log-slope, momentum, log(liveMean+1),
+//     favourites ratio, session minutes / 20, log(last3/liveMean).
+//   * F: D plus log(visits+1) and log(days since release).
+// P(breakout) averages the two models' 1 - Phi((log(100000-visits)-pred)/sigma).
+//
+// Adjustments on top of the plain OLS:
+//   * Spike penalty — a one-day spike (max/median > 4) with no follow
+//     through (momentum < 1.2) is a flash: pred -0.5, P x 0.5.
+//   * Steady-grower correction — a game growing steadily (log-slope
+//     above 0.10 for at least 7 live days, no spike) compounds, and a
+//     linear-in-logs OLS underestimates that compounding, so its
 //     log-future prediction is lifted by +0.40 before P is computed.
-//     This is what flips the practice snapshot p06 from a fail to a
-//     pass, and it lifts the other normal/viral weeks too.
-//   * k = number of games with P > 0.15, clamped to [3, 10].
-//   * No-breakout-week gate (soft z-score, new in v2): three snapshot
-//     signals — platform last7/first7, mean last3/live-mean drift, and
-//     the share of eligible games with a positive slope — are combined
-//     into one z-score. When the snapshot has at least 100 games and
-//     z < 0 the week looks like a no-breakout week and the answer is [].
-//     The soft form replaces v1's hard AND gate; it makes exactly the
-//     same calls on all 12 practice snapshots, but with a much wider
-//     margin (breakout weeks z >= +2.5, no-breakout weeks z <= -4.3),
-//     so a hidden week near one threshold cannot flip the gate alone.
-//   * Momentum uses the calendar previous 3 days (including pre-release
-//     zeros). A game with no previous 3 days (prev3 = 0) gets
-//     momentum = last3, which the negative momentum coefficient turns
-//     into a strong penalty: a game with under 3 days of history has no
-//     reliable momentum signal and is kept out of the picks.
+//   * No-breakout-week gate — three snapshot signals (platform
+//     last7/first7, mean last3/live-mean drift, share of eligible games
+//     with a positive slope) combine into one z-score. On a snapshot of
+//     100+ games with z < 0 the week looks like a no-breakout week and
+//     the answer is empty.
+// Answer size k = number of games with P > 0.15, clamped to [3, 10].
+// Momentum uses the calendar previous 3 days (including pre-release
+// zeros). A game with no previous 3 days (prev3 = 0) gets momentum =
+// last3, which the negative momentum coefficient turns into a strong
+// penalty, keeping short-history games out of the picks.
 import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname, basename, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,7 +48,7 @@ const P_THRESHOLD = W.p_threshold;
 const K_FLOOR = W.k_floor;
 const K_CAP = W.k_cap;
 
-// Normal CDF via erf (Abramowitz & Stegun 7.1.26, |error| < 1.5e-7).
+// Standard normal CDF via erf (Abramowitz & Stegun 7.1.26, |err| < 1.5e-7).
 function erf(x) {
   const s = x < 0 ? -1 : 1;
   const ax = Math.abs(x);
@@ -66,6 +61,9 @@ function phi(x) {
 }
 
 function mean(xs) {
+  // Defensive: an empty slice (a 1-day history has no previous 3 days)
+  // means 0, not NaN, so no NaN ever flows into momentum.
+  if (xs.length === 0) return 0;
   let s = 0;
   for (const x of xs) s += x;
   return s / xs.length;
